@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Blackjack mit Freunden</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;background:radial-gradient(ellipse at 50% 30%,#178a5c,#0b5138 60%,#062c20) fixed;color:#fbf7ea;font-family:system-ui,sans-serif;text-align:center;padding:12px}
+main{max-width:720px;margin:auto;display:flex;flex-direction:column;gap:12px;align-items:center}
+h1,h2,#msg{font-family:Georgia,serif;color:#e6c36a}
+input{padding:12px;border-radius:8px;border:0;font-size:1rem;width:100%;max-width:300px}
+button{min-height:48px;padding:0 16px;border:0;border-radius:12px;background:#e6c36a;color:#241b05;font:700 1rem system-ui;cursor:pointer}
+button:disabled{opacity:.35}
+.row{display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
+.seats{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;width:100%}
+.seat{background:#0004;border-radius:12px;padding:8px;min-width:150px;border:2px solid transparent}
+.turn{border-color:#e6c36a;box-shadow:0 0 16px #e6c36a}
+.card{display:inline-block;width:46px;padding:10px 0;margin:2px;border-radius:7px;background:#fbf7ea;color:#14181c;font:700 1.05rem/1.25 Georgia,serif;animation:deal .4s}
+.red{color:#c01f35}.back{background:#8e1b2c;color:#fbf7ea}
+.chip{width:56px;height:56px;padding:0;border-radius:50%;border:5px dashed #fff;color:#fff;font-size:.75rem}
+#banner{position:fixed;inset:0;display:none;place-items:center;pointer-events:none;font:900 clamp(2.2rem,11vw,5rem) Georgia,serif;background:#000a;color:#ffd76a;animation:pop .5s}
+@keyframes deal{from{transform:translateY(-60px) rotate(20deg);opacity:0}}
+@keyframes pop{from{transform:scale(0)}}
+[hidden]{display:none!important}
+footer{font-size:.75rem;opacity:.65;margin-top:16px}
+</style>
+</head>
+<body>
+<main>
+<h1>Blackjack mit Freunden</h1>
+<div id="lobby" class="row" style="flex-direction:column;align-items:center;width:100%">
+ <input id="name" maxlength="14" placeholder="Dein Name">
+ <button id="create">Tisch erstellen</button>
+ <input id="code" maxlength="6" placeholder="Raumcode" autocapitalize="characters">
+ <button id="join">Beitreten</button>
+</div>
+<div id="info" role="status"></div>
+<div id="game" hidden style="display:flex;flex-direction:column;gap:12px;align-items:center;width:100%">
+ <div class="row"><b id="room"></b><button id="share">Link kopieren</button></div>
+ <div><h2 id="dl">Dealer</h2><div id="dealer"></div></div>
+ <div id="msg"></div>
+ <div class="seats" id="seats"></div>
+ <div id="bets"><div class="row" id="chips"></div><p id="stake" style="margin:8px"></p>
+  <div class="row"><button id="clear">Löschen</button><button id="allin">All in</button><button id="ready">Setzen</button></div></div>
+ <div class="row" id="acts"><button id="hit">Karte</button><button id="stand">Halten</button><button id="dbl">Verdoppeln</button></div>
+ <div class="row" id="host"><button id="go">Jetzt austeilen</button><button id="skip">Spieler überspringen</button></div>
+</div>
+<footer>Reines Unterhaltungsspiel mit Spielgeld, ohne Echtgeld.</footer>
+</main>
+<div id="banner"></div>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const PRE='bj-freunde-', BETS=[500,1000,2000,5000,10000,25000], COL=['#b3243b','#1f5fb4','#6b2f9e','#1b1b1f','#c26a00','#0e7c86'];
+const $=id=>document.getElementById(id), fmt=n=>n.toLocaleString('de-DE');
+const esc=t=>String(t).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+let isHost=false, conn=null, myId='', V=null, stake=0, lastBanner=0;
+let wallet={bal:5000,refillAt:null};
+try{wallet=JSON.parse(localStorage.getItem('bj-online'))||wallet}catch(e){}
+
+// ---------- Gastgeber: verwaltet Karten und Regeln ----------
+const G={players:[],dealer:[],phase:'bet',turn:null,deck:[],conns:{},event:null};
+function draw(){
+ if(G.deck.length<52){
+  G.deck=[];
+  for(let n=0;n<6;n++)for(const s of '♠♥♦♣')for(const r of ['A','2','3','4','5','6','7','8','9','10','J','Q','K'])G.deck.push({r,s});
+  for(let i=G.deck.length-1;i>0;i--){const j=Math.random()*(i+1)|0;[G.deck[i],G.deck[j]]=[G.deck[j],G.deck[i]]}
+ }
+ return G.deck.pop();
+}
+function val(h){
+ let t=0,a=0;
+ for(const c of h){t+=c.r==='A'?11:(Number(c.r)||10);if(c.r==='A')a++}
+ while(t>21&&a){t-=10;a--}
+ return t;
+}
+const natural=h=>h.length===2&&val(h)===21;
+function addPlayer(id,m){
+ if(G.players.length>=5)return false;
+ const bal=Math.floor(Math.min(1e12,Math.max(0,Number(m.bal)||0)));
+ G.players.push({id,name:String(m.name||'Gast').slice(0,14),bal,refillAt:Number(m.refillAt)||null,bet:0,hand:[],done:true,result:''});
+ return true;
+}
+function start(){
+ const act=G.players.filter(p=>p.bet);
+ if(G.phase!=='bet'||!act.length)return;
+ G.phase='play';G.dealer=[];
+ for(const p of G.players){p.hand=[];p.result='';p.done=!p.bet}
+ for(let i=0;i<2;i++){act.forEach(p=>p.hand.push(draw()));G.dealer.push(draw())}
+ for(const p of act)if(natural(p.hand)||natural(G.dealer))p.done=true;
+ if(act.some(p=>natural(p.hand)))G.event={t:'BLACKJACK!',n:Date.now()};
+ advance();
+}
+function advance(){
+ const next=G.players.find(p=>!p.done);
+ if(next){G.turn=next.id;return}
+ const act=G.players.filter(p=>p.bet);
+ if(!natural(G.dealer)&&act.some(p=>val(p.hand)<=21&&!natural(p.hand)))while(val(G.dealer)<17)G.dealer.push(draw());
+ const b=val(G.dealer), dn=natural(G.dealer);
+ for(const p of act){
+  const a=val(p.hand), pn=natural(p.hand);
+  let pay=0;
+  if((pn&&dn)||(!pn&&!dn&&a<=21&&a===b))pay=p.bet;
+  else if(pn)pay=Math.floor(p.bet*2.5);
+  else if(!dn&&a<=21&&(b>21||a>b))pay=p.bet*2;
+  p.bal+=pay;
+  p.result=pay>p.bet?'+'+fmt(pay-p.bet):pay?'Unentschieden':'−'+fmt(p.bet);
+  p.bet=0;
+ }
+ if(dn)G.event={t:'DEALER BLACKJACK',n:Date.now()};
+ G.phase='bet';G.turn=null;
+}
+function action(id,m){
+ const p=G.players.find(x=>x.id===id);
+ if(!p)return;
+ if(m.t==='bet'&&G.phase==='bet'&&!p.bet){
+  const v=Math.floor(Number(m.v));
+  if(!(v>0&&v<=p.bal))return;
+  p.bet=v;p.bal-=v;
+ }else if(G.phase==='play'&&G.turn===id){
+  if(m.t==='hit'){p.hand.push(draw());if(val(p.hand)>=21)p.done=true}
+  else if(m.t==='stand')p.done=true;
+  else if(m.t==='double'&&p.hand.length===2&&p.bal>=p.bet){p.bal-=p.bet;p.bet*=2;p.hand.push(draw());p.done=true}
+  else return;
+  advance();
+ }else return;
+ if(G.phase==='bet'&&m.t==='bet'&&G.players.every(x=>x.bet||!x.bal))start();
+ broadcast();
+}
+function remove(id){
+ G.players=G.players.filter(p=>p.id!==id);delete G.conns[id];
+ if(G.phase==='play'){if(G.players.some(p=>p.bet))advance();else G.phase='bet'}
+ broadcast();
+}
+function broadcast(){
+ const hide=G.phase==='play';
+ const view={players:G.players,dealer:hide?[G.dealer[0],null]:G.dealer,dv:val(hide?G.dealer.slice(0,1):G.dealer),phase:G.phase,turn:G.turn,event:G.event};
+ for(const c of Object.values(G.conns))if(c.open)c.send(view);
+ show(JSON.parse(JSON.stringify(view)));
+}
+
+// ---------- Anzeige ----------
+const card=c=>c?`<span class="card${'♥♦'.includes(c.s)?' red':''}">${esc(c.r)}<br>${esc(c.s)}</span>`:'<span class="card back">?<br>?</span>';
+function html(id,h){if($(id).dataset.h!==h){$(id).dataset.h=h;$(id).innerHTML=h}}
+function show(v){
+ V=v;
+ const me=v.players.find(p=>p.id===myId);
+ if(!me)return;
+ wallet={bal:me.bal,refillAt:me.refillAt};
+ try{localStorage.setItem('bj-online',JSON.stringify(wallet))}catch(e){}
+ html('dealer',v.dealer.map(card).join(''));
+ $('dl').textContent=v.dealer.length?'Dealer: '+v.dv:'Dealer';
+ html('seats',v.players.map(p=>`<div class="seat${p.id===v.turn?' turn':''}"><b>${esc(p.name)}${p.id===myId?' (du)':''}</b><div>${p.hand.map(card).join('')}</div>${p.hand.length?val(p.hand)+' Punkte<br>':''}🪙 ${fmt(p.bal)}${p.bet?' · Einsatz '+fmt(p.bet):''}<br><b>${esc(p.result)}</b></div>`).join(''));
+ const bet=v.phase==='bet'&&!me.bet, mine=v.turn===myId;
+ if(stake>me.bal)stake=0;
+ $('bets').hidden=!bet||!me.bal;$('acts').hidden=!mine;
+ $('dbl').disabled=!(me.hand.length===2&&me.bal>=me.bet);
+ [...$('chips').children].forEach((c,i)=>c.disabled=BETS[i]>me.bal-stake);
+ $('stake').textContent=stake?(stake===me.bal?'ALL IN: ':'Einsatz: ')+fmt(stake):'Wähle deinen Einsatz';
+ $('ready').disabled=!stake;
+ $('host').hidden=!isHost;
+ $('go').hidden=v.phase!=='bet'||!v.players.some(p=>p.bet);
+ $('skip').hidden=v.phase!=='play'||mine;
+ let msg=mine?'Du bist dran!':v.phase==='play'?'Warte auf '+(v.players.find(p=>p.id===v.turn)||{}).name:me.bet?'Warte auf die anderen …':'Neue Runde';
+ if(!me.bal&&me.refillAt&&bet){const s=Math.max(0,Math.ceil((me.refillAt-Date.now())/1000));msg=`Gratis-Münzen in ${s/60|0}:${String(s%60).padStart(2,'0')}`}
+ $('msg').textContent=msg;
+ if(v.event&&v.event.n!==lastBanner){
+  lastBanner=v.event.n;
+  const b=$('banner');b.textContent=v.event.t;b.style.color=v.event.t[0]==='D'?'#ff4258':'#ffd76a';b.style.display='grid';
+  setTimeout(()=>b.style.display='none',2200);
+ }
+}
+
+// ---------- Verbindung ----------
+const send=m=>isHost?action(myId,m):conn.send(m);
+function enter(code){
+ $('lobby').hidden=true;$('game').hidden=false;$('info').textContent='';
+ $('room').textContent='Raum: '+code;
+ $('share').onclick=()=>{const l=location.href.split('?')[0]+'?raum='+code;navigator.clipboard?.writeText(l).then(()=>$('share').textContent='Kopiert!',()=>$('info').textContent=l)};
+}
+function connect(host){
+ const name=$('name').value.trim(), info=t=>$('info').textContent=t;
+ let code=$('code').value.trim().toUpperCase();
+ if(!name)return info('Bitte gib deinen Namen ein.');
+ if(!host&&!code)return info('Bitte gib den Raumcode ein.');
+ if(!window.Peer)return info('Verbindungsdienst nicht geladen. Prüfe dein Internet und lade neu.');
+ if(host)code=Array.from({length:5},()=>'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.random()*32|0]).join('');
+ isHost=host;info('Verbinde …');$('create').disabled=$('join').disabled=true;
+ const fail=t=>{info(t);$('create').disabled=$('join').disabled=false};
+ const peer=new Peer(host?PRE+code:undefined);
+ peer.on('error',e=>fail(e.type==='peer-unavailable'?'Diesen Raum gibt es nicht.':'Verbindungsfehler: '+e.type));
+ peer.on('open',id=>{
+  myId=id;
+  const hello={t:'join',name,...wallet};
+  if(host){
+   enter(code);addPlayer(myId,hello);broadcast();
+   peer.on('connection',c=>{
+    c.on('data',m=>{
+     if(!m)return;
+     if(m.t==='join'&&!G.conns[c.peer]){if(addPlayer(c.peer,m)){G.conns[c.peer]=c;broadcast()}else c.send({full:true})}
+     else action(c.peer,m);
+    });
+    c.on('close',()=>remove(c.peer));
+   });
+   setInterval(()=>{
+    for(const p of G.players){
+     if(p.bal>0||p.bet)p.refillAt=null;
+     else if(!p.refillAt)p.refillAt=Date.now()+300000;
+     else if(Date.now()>=p.refillAt){p.bal=1000;p.refillAt=null}
+    }
+    broadcast();
+   },1000);
+  }else{
+   conn=peer.connect(PRE+code,{reliable:true});
+   conn.on('open',()=>{enter(code);conn.send(hello)});
+   conn.on('data',v=>v.full?info('Der Tisch ist voll (5 Spieler).'):show(v));
+   conn.on('close',()=>{info('Der Gastgeber hat den Tisch verlassen. Lade die Seite neu.');$('game').hidden=true});
+  }
+ });
+}
+BETS.forEach((v,i)=>{
+ const c=document.createElement('button');c.className='chip';c.style.background=COL[i];c.textContent=fmt(v);
+ c.onclick=()=>{stake+=v;show(V)};$('chips').append(c);
+});
+$('clear').onclick=()=>{stake=0;show(V)};
+$('allin').onclick=()=>{stake=wallet.bal;show(V)};
+$('ready').onclick=()=>{const v=stake;stake=0;send({t:'bet',v})};
+$('hit').onclick=()=>send({t:'hit'});$('stand').onclick=()=>send({t:'stand'});$('dbl').onclick=()=>send({t:'double'});
+$('go').onclick=()=>{start();broadcast()};
+$('skip').onclick=()=>action(G.turn,{t:'stand'});
+$('create').onclick=()=>connect(true);$('join').onclick=()=>connect(false);
+$('code').value=new URLSearchParams(location.search).get('raum')||'';
+</script>
+</body>
+</html>
